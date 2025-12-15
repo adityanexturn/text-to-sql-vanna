@@ -31,7 +31,7 @@ class DatabaseAgent:
         self.gemini_key = os.getenv("GEMINI_API_KEY")
         if self.gemini_key:
             genai.configure(api_key=self.gemini_key)
-            self.gemini_model = genai.GenerativeModel('gemini-pro')
+            self.gemini_model = genai.GenerativeModel('gemini-2.5-flash') 
         
         if not self.openai_key and not self.gemini_key:
             raise ValueError("❌ No API keys found! Please set OPENAI_API_KEY or GEMINI_API_KEY in .env")
