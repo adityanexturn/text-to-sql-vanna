@@ -6,3 +6,4 @@ openai
 vanna
 plotly
 python-dotenv
+google-generativeai

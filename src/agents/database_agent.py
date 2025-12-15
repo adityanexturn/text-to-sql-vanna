@@ -1,11 +1,12 @@
 """
 Database Agent that fetches live schema and generates SQL.
-Uses Vanna 2.0 Agent API for SQL generation.
+Implements Fallback Logic: OpenAI -> Gemini.
 """
 
 from typing import List, Dict, Tuple
 import pandas as pd
 from openai import OpenAI
+import google.generativeai as genai
 import os
 from dotenv import load_dotenv
 
@@ -16,46 +17,38 @@ load_dotenv()
 
 class DatabaseAgent:
     def __init__(self):
-        """Initialize the Database Agent."""
+        """Initialize the Database Agent with Multi-Provider Support."""
         self.db = get_db_connector()
         self.recommender = get_table_recommender()
         
-        # Initialize OpenAI client directly (since Vanna 2.0 is complex)
-        api_key = os.getenv("OPENAI_API_KEY")
-        if not api_key:
-            raise ValueError("OPENAI_API_KEY not found in .env")
+        # 1. Setup OpenAI
+        self.openai_key = os.getenv("OPENAI_API_KEY")
+        self.openai_client = None
+        if self.openai_key:
+            self.openai_client = OpenAI(api_key=self.openai_key)
         
-        self.client = OpenAI(api_key=api_key)
-        print("✓ Database Agent initialized")
+        # 2. Setup Gemini (Fallback)
+        self.gemini_key = os.getenv("GEMINI_API_KEY")
+        if self.gemini_key:
+            genai.configure(api_key=self.gemini_key)
+            self.gemini_model = genai.GenerativeModel('gemini-pro')
+        
+        if not self.openai_key and not self.gemini_key:
+            raise ValueError("❌ No API keys found! Please set OPENAI_API_KEY or GEMINI_API_KEY in .env")
+            
+        print("✓ Database Agent initialized (Dual-Provider Mode)")
     
     def _fetch_schemas_for_tables(self, table_names: List[str]) -> str:
-        """
-        Fetch live DDL for the recommended tables.
-        
-        Args:
-            table_names: List of table names
-            
-        Returns:
-            Formatted DDL string
-        """
+        """Fetch live DDL for the recommended tables."""
         ddl_parts = []
         for table in table_names:
             ddl = self.db.get_ddl(table)
             ddl_parts.append(ddl)
-        
         return "\n\n".join(ddl_parts)
     
     def _build_system_prompt(self, schemas: str) -> str:
-        """
-        Build a database-specific system prompt.
-        
-        Args:
-            schemas: DDL for relevant tables
-            
-        Returns:
-            System prompt string
-        """
-        prompt = f"""You are an expert SQLite database assistant.
+        """Build a database-specific system prompt."""
+        return f"""You are an expert SQLite database assistant.
 
 **Database Schema:**
 {schemas}
@@ -65,38 +58,19 @@ class DatabaseAgent:
 2. Use proper JOIN syntax when needed
 3. Always use table aliases (e.g., e for employees, d for departments)
 4. Column names are case-sensitive
-5. Use aggregate functions (SUM, AVG, COUNT) when appropriate
-6. Add ORDER BY and LIMIT when relevant
-7. Return ONLY the SQL query, no explanations or markdown
+5. Return ONLY the SQL query, no explanations or markdown or code blocks
 
 **Examples:**
 - For "employees in Engineering": SELECT e.* FROM employees e JOIN departments d ON e.dept_id = d.dept_id WHERE d.dept_name = 'Engineering'
-- For "average salary by department": SELECT d.dept_name, AVG(e.salary) as avg_salary FROM employees e JOIN departments d ON e.dept_id = d.dept_id GROUP BY d.dept_name
 """
-        return prompt
     
-    def generate_sql(self, question: str) -> Tuple[str, List[str]]:
-        """
-        Generate SQL query from natural language question.
-        
-        Args:
-            question: User's natural language question
+    def _generate_with_openai(self, system_prompt: str, question: str) -> str:
+        """Attempt to generate SQL using OpenAI."""
+        if not self.openai_client:
+            raise Exception("OpenAI client not initialized")
             
-        Returns:
-            Tuple of (sql_query, tables_used)
-        """
-        # Step 1: Get relevant tables via RAG
-        recommended_tables = self.recommender.recommend_tables(question)
-        
-        # Step 2: Fetch live schemas
-        schemas = self._fetch_schemas_for_tables(recommended_tables)
-        
-        # Step 3: Build system prompt
-        system_prompt = self._build_system_prompt(schemas)
-        
-        # Step 4: Call OpenAI to generate SQL
-        response = self.client.chat.completions.create(
-            model="gpt-3.5-turbo",
+        response = self.openai_client.chat.completions.create(
+            model="gpt-4o", # or gpt-4o-mini
             messages=[
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": f"Generate SQL query for: {question}"}
@@ -104,41 +78,67 @@ class DatabaseAgent:
             temperature=0,
             max_tokens=500
         )
+        return response.choices[0].message.content.strip()
+
+    def _generate_with_gemini(self, system_prompt: str, question: str) -> str:
+        """Attempt to generate SQL using Google Gemini."""
+        if not self.gemini_key:
+            raise Exception("Gemini API key not found")
+            
+        # Gemini structure is slightly different (prompt + content combined)
+        full_prompt = f"{system_prompt}\n\nUser Question: Generate SQL query for: {question}"
         
-        sql = response.choices[0].message.content.strip()
+        response = self.gemini_model.generate_content(full_prompt)
+        return response.text.strip()
+
+    def generate_sql(self, question: str) -> Tuple[str, List[str]]:
+        """
+        Generate SQL query with Fallback logic (OpenAI -> Gemini).
+        """
+        # Step 1: Get relevant tables via RAG
+        recommended_tables = self.recommender.recommend_tables(question)
         
-        # Clean up markdown formatting if present
+        # Step 2: Fetch live schemas
+        schemas = self._fetch_schemas_for_tables(recommended_tables)
+        
+        # Step 3: Build prompt
+        system_prompt = self._build_system_prompt(schemas)
+        
+        sql = ""
+        provider_used = "None"
+        
+        # Step 4: Attempt Generation with Fallback
+        try:
+            # TRY OPENAI FIRST
+            print("🔄 Attempting generation with OpenAI...")
+            sql = self._generate_with_openai(system_prompt, question)
+            provider_used = "OpenAI"
+            
+        except Exception as e_openai:
+            print(f"⚠️ OpenAI Failed: {e_openai}")
+            print("🔄 Switching to Gemini fallback...")
+            
+            try:
+                # TRY GEMINI SECOND
+                sql = self._generate_with_gemini(system_prompt, question)
+                provider_used = "Gemini"
+                
+            except Exception as e_gemini:
+                print(f"❌ Gemini Failed: {e_gemini}")
+                raise Exception(f"All AI providers failed. OpenAI: {e_openai} | Gemini: {e_gemini}")
+
+        # Clean up markdown formatting (common in both)
         sql = sql.replace("``````", "").strip()
         
-        print(f"✓ Generated SQL for '{question}'")
-        
+        print(f"✓ Generated SQL using {provider_used}")
         return sql, recommended_tables
-    
+
     def execute_sql(self, sql: str) -> pd.DataFrame:
-        """
-        Execute SQL query and return results.
-        
-        Args:
-            sql: SQL query string
-            
-        Returns:
-            DataFrame with results
-        """
         return self.db.execute_query(sql)
     
     def ask(self, question: str) -> Dict:
-        """
-        Full pipeline: question -> SQL -> results.
-        
-        Args:
-            question: Natural language question
-            
-        Returns:
-            Dictionary with sql, tables_used, and dataframe
-        """
         sql, tables = self.generate_sql(question)
         df = self.execute_sql(sql)
-        
         return {
             "question": question,
             "sql": sql,
@@ -150,7 +150,6 @@ class DatabaseAgent:
 _database_agent = None
 
 def get_database_agent() -> DatabaseAgent:
-    """Factory function for Database Agent singleton."""
     global _database_agent
     if _database_agent is None:
         _database_agent = DatabaseAgent()
